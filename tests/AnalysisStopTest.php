@@ -3042,6 +3042,16 @@ final class AnalysisStopTest extends TestCase
                     }',
                 ['InvalidParent 3', 'InvalidArgument 4'],
             ],
+            'methodReturningAMissingClassAndTheParentOfAClassWithoutParentInTheDocblockReportsBoth' => [
+                '<?php
+                    final class A {
+                        /** @return parent */
+                        public function f(): Missing {
+                            throw new Exception();
+                        }
+                    }',
+                ['InvalidParent 3', 'UndefinedClass 4'],
+            ],
             'functionWithAMissingClassThatIsSuppressedIsAnalysed' => [
                 '<?php
                     /** @psalm-suppress UndefinedClass */

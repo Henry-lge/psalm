@@ -1192,9 +1192,9 @@ final class ReturnTypeAnalyzer
             $parent_class = $classlike_storage->parent_class;
         }
 
-        if ($parent_class === null
-            && MissingParentReplacer::replace($storage->return_type) !== $storage->return_type
-        ) {
+        $has_missing_parent = $parent_class === null && MissingParentReplacer::containsParent($storage->return_type);
+
+        if ($has_missing_parent) {
             IssueBuffer::maybeAdd(
                 new InvalidParent(
                     'Cannot use parent as a return type when class has no parent',
@@ -1202,11 +1202,13 @@ final class ReturnTypeAnalyzer
                 ),
                 $storage->suppressed_issues,
             );
-
-            return;
         }
 
         if (!$storage->signature_return_type || $storage->signature_return_type === $storage->return_type) {
+            if ($has_missing_parent) {
+                return;
+            }
+
             $fleshed_out_return_type = TypeExpander::expandUnion(
                 $codebase,
                 $storage->return_type,
@@ -1255,7 +1257,7 @@ final class ReturnTypeAnalyzer
             return;
         }
 
-        if ($function instanceof Closure || $function instanceof ArrowFunction) {
+        if ($has_missing_parent || $function instanceof Closure || $function instanceof ArrowFunction) {
             return;
         }
 

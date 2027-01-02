@@ -8370,7 +8370,7 @@ final class CallableTest extends TestCase
                 'assertions' => [
                     '$one' => 'mixed',
                     '$many' => 'list<mixed>',
-                    '$shape' => 'array{item: mixed|null, name: class-string}',
+                    '$shape' => 'array{item: mixed, name: class-string}',
                     '$name' => 'class-string',
                     '$forwarded' => 'mixed',
                     '$closure' => 'Closure[impure]():mixed',
@@ -8378,6 +8378,137 @@ final class CallableTest extends TestCase
                 ],
                 'ignored_issues' => ['InvalidParent', 'MixedAssignment'],
                 'php_version' => '8.1',
+            ],
+            'parentInTheReturnTypeOfAFunctionOfAClassWithoutParentIsMixedInItsBody' => [
+                'code' => '<?php
+                    final class NoParent {
+                        /**
+                         * @param list<parent> $items
+                         * @return list<parent>
+                         */
+                        public function same(array $items): array {
+                            return $items;
+                        }
+                    }',
+                'assertions' => [],
+                'ignored_issues' => ['InvalidParent'],
+            ],
+            'pseudoMethodReturningTheParentOfAClassWithoutParentIsMixed' => [
+                'code' => '<?php
+                    /**
+                     * @method parent make()
+                     * @method void each(callable(parent): void $callback)
+                     */
+                    final class NoParent {
+                        /** @param list<mixed> $args */
+                        public function __call(string $name, array $args): mixed {
+                            return $args[0] ?? $name;
+                        }
+                    }
+
+                    /** @method static parent make() */
+                    trait Makes {
+                        /** @param list<mixed> $args */
+                        public static function __callStatic(string $name, array $args): mixed {
+                            return $args[0] ?? $name;
+                        }
+                    }
+
+                    final class UsesMakes {
+                        use Makes;
+                    }
+
+                    $item = new NoParent();
+                    $item->make()->anything();
+                    $item->each(function ($value): void {
+                        $value->anything();
+                    });
+                    $made = $item->make();
+                    $closure = UsesMakes::make(...);
+                    $closure()->anything();',
+                'assertions' => [
+                    '$made' => 'mixed',
+                    '$closure' => 'Closure[impure]():mixed',
+                ],
+                'ignored_issues' => ['MixedAssignment', 'MixedMethodCall'],
+                'php_version' => '8.1',
+            ],
+            'propertyAndVarOfTheParentOfAClassWithoutParentAreMixed' => [
+                'code' => '<?php
+                    trait HasItem {
+                        /** @var parent */
+                        public $of_trait = null;
+                    }
+
+                    /** @property parent $magic */
+                    final class NoParent {
+                        use HasItem;
+
+                        /** @var parent */
+                        public $item = null;
+
+                        /** @var list<parent|int> */
+                        public static array $items = [];
+
+                        public function __get(string $name): mixed {
+                            return $name;
+                        }
+
+                        public function f(mixed $value): void {
+                            /** @var parent $value */
+                            $value->anything();
+                        }
+                    }
+
+                    $object = new NoParent();
+                    $object->item->anything();
+                    $object->magic->anything();
+                    $object->of_trait->anything();
+                    $item = $object->item;
+                    $items = NoParent::$items;',
+                'assertions' => [
+                    '$item' => 'mixed',
+                    '$items' => 'list<mixed>',
+                ],
+                'ignored_issues' => ['MixedAssignment', 'MixedMethodCall'],
+                'php_version' => '8.0',
+            ],
+            'unionWithTheParentOfAClassWithoutParentIsMixed' => [
+                'code' => '<?php
+                    interface HasNoParent {
+                        /** @return parent|int */
+                        public function either();
+
+                        /** @return parent&Countable */
+                        public function both();
+                    }
+
+                    /** @var HasNoParent $item */
+                    $either = $item->either();
+                    $both = $item->both();',
+                'assertions' => [
+                    '$either' => 'mixed',
+                    '$both' => 'mixed',
+                ],
+                'ignored_issues' => ['InvalidParent', 'MixedAssignment'],
+            ],
+            'parentOfATraitIsThatOfTheClassUsingIt' => [
+                'code' => '<?php
+                    class Base {}
+
+                    trait HasItem {
+                        /** @var ?parent */
+                        public $item = null;
+                    }
+
+                    final class Child extends Base {
+                        use HasItem;
+                    }
+
+                    $item = (new Child())->item;',
+                'assertions' => [
+                    '$item' => 'Base|null',
+                ],
             ],
             'closureParamWithSelfOfATraitMethodOutsideOfAClass' => [
                 'code' => '<?php

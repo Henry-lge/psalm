@@ -3570,7 +3570,7 @@ abstract class FunctionLikeAnalyzer extends SourceAnalyzer
                     // a type the parameter takes from an overridden method is reported there
                     if ($this->getParentFQCLN() === null
                         && $param_type === ($own_params[$offset]->type ?? null)
-                        && MissingParentReplacer::replace($param_type) !== $param_type
+                        && MissingParentReplacer::containsParent($param_type)
                     ) {
                         IssueBuffer::maybeAdd(
                             new InvalidParent(

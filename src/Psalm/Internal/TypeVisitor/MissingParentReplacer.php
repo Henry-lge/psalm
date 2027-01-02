@@ -7,6 +7,7 @@ namespace Psalm\Internal\TypeVisitor;
 use Override;
 use Psalm\Type\Atomic;
 use Psalm\Type\Atomic\TClassString;
+use Psalm\Type\Atomic\TLiteralClassString;
 use Psalm\Type\Atomic\TMixed;
 use Psalm\Type\Atomic\TNamedObject;
 use Psalm\Type\MutableTypeVisitor;
@@ -31,6 +32,11 @@ final class MissingParentReplacer extends MutableTypeVisitor
         return $type;
     }
 
+    public static function containsParent(Union $type): bool
+    {
+        return self::replace($type) !== $type;
+    }
+
     /**
      * @psalm-capabilities write-refs
      */
@@ -43,7 +49,7 @@ final class MissingParentReplacer extends MutableTypeVisitor
 
                 return self::DONT_TRAVERSE_CHILDREN;
             }
-        } elseif ($type instanceof TClassString) {
+        } elseif ($type instanceof TClassString || $type instanceof TLiteralClassString) {
             $type = self::replaceInClassString($type);
         }
 
@@ -53,9 +59,26 @@ final class MissingParentReplacer extends MutableTypeVisitor
     /**
      * @psalm-pure
      */
-    public static function replaceInClassString(TClassString $type): TClassString
+    public static function replaceInClassString(
+        TClassString|TLiteralClassString $type,
+    ): TClassString|TLiteralClassString {
+        if (!self::isClassStringOfParent($type)) {
+            return $type;
+        }
+
+        return $type instanceof TClassString
+            ? $type->setAs('object', null)
+            : new TClassString(from_docblock: $type->from_docblock);
+    }
+
+    /**
+     * Whether the type is `class-string<parent>` or `parent::class`
+     *
+     * @psalm-pure
+     */
+    public static function isClassStringOfParent(TClassString|TLiteralClassString $type): bool
     {
-        return strtolower($type->as) === 'parent' ? $type->setAs('object', null) : $type;
+        return strtolower($type instanceof TClassString ? $type->as : $type->value) === 'parent';
     }
 
     /**

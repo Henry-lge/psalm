@@ -4898,6 +4898,14 @@ final class MethodSignatureTest extends TestCase
                     }',
                 'error_message' => 'InvalidParent - src' . DIRECTORY_SEPARATOR . 'somefile.php:3:36',
             ],
+            'closureParamParentClassNameWithNoParent' => [
+                'code' => '<?php
+                    final class NoParent {
+                        /** @param callable(parent::class): void $callback */
+                        public function withName(callable $callback): void {}
+                    }',
+                'error_message' => 'InvalidParent - src' . DIRECTORY_SEPARATOR . 'somefile.php:3:36',
+            ],
             'closureParamParentOfATraitUsedByAClassWithNoParent' => [
                 'code' => '<?php
                     trait Checks {

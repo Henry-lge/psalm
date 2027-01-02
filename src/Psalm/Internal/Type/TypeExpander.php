@@ -418,7 +418,8 @@ final class TypeExpander
      * @param bool $final whether `static` is the class of $static_class_type, not late static: the class is final, or
      *                    the object a method is called on isn't late static itself
      * @param string|false|null $parent_class what `parent` names: false when the class has none, which makes it mixed,
-     *                                        null to keep it
+     *                                        null when it is not known, which makes it mixed too if $self_class is a
+     *                                        class without a parent, and keeps it otherwise
      */
     public static function expandUnion(
         Codebase $codebase,
@@ -494,6 +495,31 @@ final class TypeExpander
     }
 
     /**
+     * Whether the type is an object of `parent`, or an intersection with it, and the class has no parent
+     *
+     * @psalm-mutation-free
+     */
+    private function isMissingParent(Atomic $type): bool
+    {
+        return MissingParentReplacer::isParent($type) && $this->hasNoParent();
+    }
+
+    /**
+     * @psalm-mutation-free
+     */
+    private function hasNoParent(): bool
+    {
+        if ($this->parent_class !== null || $this->self_class === null) {
+            return $this->parent_class === false;
+        }
+
+        $storage = $this->codebase->classlikes->getStorageFor($this->self_class);
+
+        // the `parent` of a trait is that of the class using it
+        return $storage !== null && $storage->parent_class === null && !$storage->is_trait;
+    }
+
+    /**
      * @psalm-suppress InaccessibleProperty We just created the type
      */
     private function expand(Union $return_type): Union
@@ -534,6 +560,11 @@ final class TypeExpander
                 $new_return_type_parts[] = $return_type_part;
 
                 continue;
+            }
+
+            // nothing else is known of a union with it
+            if ($this->isMissingParent($return_type_part)) {
+                return $return_type->setTypes([new TMixed(false, $return_type_part->from_docblock)]);
             }
 
             $type_alias = $return_type_part instanceof TTypeAlias
@@ -1015,14 +1046,15 @@ final class TypeExpander
             return [new TTypeVariable($return_type->name, $return_type->bounds, $return_type->from_docblock)];
         }
 
-        if ($this->parent_class === false) {
-            if (MissingParentReplacer::isParent($return_type)) {
-                return [new TMixed(false, $return_type->from_docblock)];
-            }
+        if ($this->isMissingParent($return_type)) {
+            return [new TMixed(false, $return_type->from_docblock)];
+        }
 
-            if ($return_type instanceof TClassString) {
-                $return_type = MissingParentReplacer::replaceInClassString($return_type);
-            }
+        if (($return_type instanceof TClassString || $return_type instanceof TLiteralClassString)
+            && MissingParentReplacer::isClassStringOfParent($return_type)
+            && $this->hasNoParent()
+        ) {
+            $return_type = MissingParentReplacer::replaceInClassString($return_type);
         }
 
         if ($return_type instanceof TNamedObject) {
@@ -1190,12 +1222,8 @@ final class TypeExpander
                 return [$return_type->setValue($this->self_class)];
             }
 
-            if ($this->parent_class !== null && strcasecmp($return_type->value, 'parent') === 0) {
-                return [
-                    $this->parent_class === false
-                        ? new TClassString(from_docblock: $return_type->from_docblock)
-                        : $return_type->setValue($this->parent_class),
-                ];
+            if (is_string($this->parent_class) && strcasecmp($return_type->value, 'parent') === 0) {
+                return [$return_type->setValue($this->parent_class)];
             }
 
             return [$return_type];
