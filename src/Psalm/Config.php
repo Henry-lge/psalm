@@ -656,6 +656,11 @@ final class Config
 
     public bool $literal_array_key_check = false;
 
+    /**
+     * Whether to report the use of code marked `@experimental`
+     */
+    public bool $report_experimental_usage = false;
+
     public bool $all_functions_global = false;
 
     public bool $all_constants_global = false;
@@ -1727,6 +1732,7 @@ final class Config
             'restrictReturnTypes' => 'restrict_return_types',
             'limitMethodComplexity' => 'limit_method_complexity',
             'disallowLiteralKeysOnUnshapedArrays' => 'literal_array_key_check',
+            'reportExperimentalUsage' => 'report_experimental_usage',
             'allFunctionsGlobal' => 'all_functions_global',
             'allConstantsGlobal' => 'all_constants_global',
             'forceJit' => 'force_jit',
@@ -1891,7 +1897,7 @@ final class Config
 
             if (!in_array($attribute_text, [1, 2, 3, 4, 5, 6, 7, 8], true)) {
                 throw new ConfigException(
-                    'Invalid error level ' . $config_xml['errorLevel'],
+                    'Invalid error level ' . (string) $config_xml['errorLevel'],
                 );
             }
 
@@ -3482,7 +3488,7 @@ final class Config
             return 'TaintedInput';
         }
 
-        if (preg_match('/^(False|Null)[A-Z]/', $issue_type) && !strpos($issue_type, 'Reference')) {
+        if (preg_match('/^(False|Null)[A-Z]/', $issue_type) && !str_contains($issue_type, 'Reference')) {
             return preg_replace('/^(False|Null)/', 'Invalid', $issue_type, 1);
         }
 
@@ -3736,27 +3742,21 @@ final class Config
         }
 
         // Genuinely-new classes from every version live in PhpVersionedClasses.phpstub (always
-        // loaded via internal_stubs). When the running PHP is older than the newest of them, its
-        // reflection cannot provide them, so preload the file too.
-        if (PHP_VERSION_ID < 8_06_00) {
-            $versioned_classes_path = dirname(__DIR__, 2) . '/stubs/PhpVersionedClasses.phpstub';
+        // loaded via internal_stubs). Reflection cannot provide those newer than the running PHP, nor
+        // the version of the others, which tells a polyfill from a duplicate, so preload the file too.
+        $versioned_classes_path = dirname(__DIR__, 2) . '/stubs/PhpVersionedClasses.phpstub';
 
-            if (!file_exists($versioned_classes_path)) {
-                throw new UnexpectedValueException('Cannot locate versioned PHP classes');
-            }
-
-            $core_generic_files[] = $versioned_classes_path;
+        if (!file_exists($versioned_classes_path)) {
+            throw new UnexpectedValueException('Cannot locate versioned PHP classes');
         }
+
+        $core_generic_files[] = $versioned_classes_path;
 
         if (PHP_VERSION_ID < 8_06_00 && $codebase->analysis_php_version_id >= 8_01_00) {
             $core_generic_files[] = dirname(__DIR__, 2) . '/stubs/PhpVersionedEnums.phpstub';
         }
 
         $stub_files = array_merge($core_generic_files, $this->preloaded_stub_files);
-
-        if ($stub_files === []) {
-            return;
-        }
 
         // what a preloaded stub overrides is scanned first, as it is before the other stubs: the original isn't scanned
         // once the stub declared it

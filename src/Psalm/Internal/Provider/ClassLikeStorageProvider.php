@@ -6,11 +6,14 @@ namespace Psalm\Internal\Provider;
 
 use InvalidArgumentException;
 use LogicException;
+use Psalm\CodeLocation;
 use Psalm\Internal\Analyzer\ProjectAnalyzer;
+use Psalm\Internal\Codebase\InternalCallMapHandler;
 use Psalm\Issue\DuplicateClass;
 use Psalm\IssueBuffer;
 use Psalm\Storage\ClassLikeStorage;
 
+use function array_diff_key;
 use function strcmp;
 use function strtolower;
 
@@ -19,6 +22,30 @@ use function strtolower;
  */
 final class ClassLikeStorageProvider
 {
+    /**
+     * The PHP version of the classes that replaced a resource: they have no method the callmaps would date, and no stub
+     * of PhpVersionedClasses.phpstub
+     */
+    private const VERSIONS_OF_CLASSES_WITHOUT_METHODS = [
+        'addressinfo' => 8_00_00,
+        'deflatecontext' => 8_00_00,
+        'enchantbroker' => 8_00_00,
+        'enchantdictionary' => 8_00_00,
+        'gdfont' => 8_01_00,
+        'gdimage' => 8_00_00,
+        'inflatecontext' => 8_00_00,
+        'opensslasymmetrickey' => 8_00_00,
+        'opensslcertificate' => 8_00_00,
+        'opensslcertificatesigningrequest' => 8_00_00,
+        'shmop' => 8_00_00,
+        'soap\sdl' => 8_04_00,
+        'soap\url' => 8_04_00,
+        'sysvmessagequeue' => 8_00_00,
+        'sysvsemaphore' => 8_00_00,
+        'sysvsharedmemory' => 8_00_00,
+        'xmlparser' => 8_00_00,
+    ];
+
     /**
      * Storing this statically is much faster (at least in PHP 7.2.1)
      *
@@ -32,6 +59,35 @@ final class ClassLikeStorageProvider
      * @var array<string, ClassLikeStorage>
      */
     private static array $new_storage = [];
+
+    /**
+     * The storages held before this scanning process started. It doesn't send them back, but a class-like one of them
+     * declares is declared again, as in a single process.
+     *
+     * @var array<string, ClassLikeStorage>
+     */
+    private static array $inherited_storage = [];
+
+    /**
+     * The name and location of the declarations dropped for another one, by lowercase name then hash of the location
+     *
+     * @var array<string, array<string, array{string, CodeLocation}>>
+     */
+    private array $duplicates = [];
+
+    /**
+     * The class-likes having a declaration reported as a duplicate
+     *
+     * @var array<string, true>
+     */
+    private array $redeclared = [];
+
+    /**
+     * The class-likes having each method, declared or inherited, or null until getAllWithMethod() needs them
+     *
+     * @var array<lowercase-string, list<ClassLikeStorage>>|null
+     */
+    private static ?array $storages_by_method = null;
 
     /**
      * @psalm-mutation-free
@@ -63,6 +119,16 @@ final class ClassLikeStorageProvider
     }
 
     /**
+     * The storage that has the name, scanned by this process or before it started
+     *
+     * @psalm-capabilities read-globals
+     */
+    public function getDeclared(string $fq_classlike_name_lc): ?ClassLikeStorage
+    {
+        return self::$storage[$fq_classlike_name_lc] ?? self::$inherited_storage[$fq_classlike_name_lc] ?? null;
+    }
+
+    /**
      * @return ClassLikeStorage|null null if the cache has no storage for the class-like in the file, or the name is
      *                               already taken by a declaration in another file (or by the native class)
      */
@@ -74,6 +140,12 @@ final class ClassLikeStorageProvider
             $in_memory = self::$storage[$fq_classlike_name_lc];
 
             return $in_memory->stmt_location?->file_path === $file_path ? $in_memory : null;
+        }
+
+        if (isset(self::$inherited_storage[$fq_classlike_name_lc])
+            && self::$inherited_storage[$fq_classlike_name_lc]->stmt_location?->file_path !== $file_path
+        ) {
+            return null;
         }
 
         if (!$this->cache) {
@@ -102,6 +174,28 @@ final class ClassLikeStorageProvider
     }
 
     /**
+     * The class-likes having the method, declared or inherited, once the codebase is populated
+     *
+     * @param lowercase-string $method_name_lc
+     * @return list<ClassLikeStorage>
+     * @psalm-capabilities read-props|read-globals|write-globals
+     */
+    public static function getAllWithMethod(string $method_name_lc): array
+    {
+        if (self::$storages_by_method === null) {
+            self::$storages_by_method = [];
+
+            foreach (self::$storage as $storage) {
+                foreach ($storage->declaring_method_ids as $name_lc => $_) {
+                    self::$storages_by_method[$name_lc][] = $storage;
+                }
+            }
+        }
+
+        return self::$storages_by_method[$method_name_lc] ?? [];
+    }
+
+    /**
      * @return array<string, ClassLikeStorage>
      * @psalm-capabilities read-globals
      */
@@ -112,23 +206,35 @@ final class ClassLikeStorageProvider
 
     /**
      * @param array<string, ClassLikeStorage> $more
-     * @param array<string, ClassLikeStorage> $earlier the storages held before the scanning processes started
      */
-    public function addMore(array $more, array $earlier, int $analysis_php_version_id): void
+    public function addMore(array $more, int $analysis_php_version_id): void
     {
-        $analyzer = ProjectAnalyzer::getInstance()->getCodebase()->analyzer;
+        $codebase = ProjectAnalyzer::getInstance()->getCodebase();
+        $analyzer = $codebase->analyzer;
 
         foreach ($more as $k => $storage) {
             if (isset(self::$storage[$k])) {
                 $duplicate_storage = self::$storage[$k];
                 $duplicate_location = $duplicate_storage->location ?? $duplicate_storage->stmt_location;
                 $location = $storage->location ?? $storage->stmt_location;
-                // a project polyfill of a native class stubbed with an `@since` newer than the analysed
-                // version replaces the stub, as in ClassLikeNodeScanner
-                $is_polyfill = $duplicate_storage->stubbed
-                    && $duplicate_storage->since_php_version_id !== null
-                    && $analysis_php_version_id < $duplicate_storage->since_php_version_id
-                    && $storage->user_defined;
+                // as in ClassLikeNodeScanner
+                $is_polyfill = $storage->user_defined
+                    && self::isNativeOfLaterPhpVersion($duplicate_storage, $analysis_php_version_id);
+
+                if (!$is_polyfill
+                    && $duplicate_location === null
+                    && $location !== null
+                    && $storage->user_defined
+                ) {
+                    // the native class, which reflection gives without a location, is kept as in ClassLikeNodeScanner
+                    if ($analyzer->isOwnCodeFile($location->file_path)) {
+                        $this->addDuplicate($storage->name, $location);
+                    }
+
+                    $codebase->file_storage_provider->setHasVisitorIssues($location->file_path);
+
+                    continue;
+                }
 
                 if (!$is_polyfill
                     && $duplicate_location !== null
@@ -144,31 +250,27 @@ final class ClassLikeStorageProvider
                         // the project's declaration replaces a dependency's, see ClassLikeNodeScanner
                         $new_is_kept = $is_own_code;
                     } else {
-                        // a single process keeps what it scanned before (a worker may have rescanned that file),
-                        // then the declaration in the smaller path: it takes its files in path order
-                        $earlier_storage = $earlier[$k] ?? null;
-                        $earlier_location = $earlier_storage->location ?? $earlier_storage?->stmt_location;
-                        $new_is_kept = $duplicate_location->file_path !== $earlier_location?->file_path
-                            && strcmp($location->file_path, $duplicate_location->file_path) < 0;
+                        // a single process keeps the declaration in the smaller path: it takes its files in path
+                        // order. A process sends no duplicate of what was scanned before it started.
+                        $new_is_kept = strcmp($location->file_path, $duplicate_location->file_path) < 0;
                     }
-                    [$kept, $kept_location, $dropped_location] = $new_is_kept
-                        ? [$storage, $location, $duplicate_location]
-                        : [$duplicate_storage, $duplicate_location, $location];
+                    [$dropped, $dropped_location] = $new_is_kept
+                        ? [$duplicate_storage, $duplicate_location]
+                        : [$storage, $location];
 
                     if ($is_own_code && $duplicate_is_own_code) {
-                        IssueBuffer::maybeAdd(
-                            new DuplicateClass(
-                                'Class ' . $kept->name . ' has already been defined in ' . $kept_location->file_path,
-                                $dropped_location,
-                            ),
-                        );
-
-                        $kept->has_visitor_issues = true;
+                        $this->addDuplicate($dropped->name, $dropped_location);
                     }
+
+                    $codebase->file_storage_provider->setHasVisitorIssues($dropped_location->file_path);
 
                     if (!$new_is_kept) {
                         continue;
                     }
+                }
+
+                if ($duplicate_storage->populated) {
+                    $this->repopulateDescendants($duplicate_storage);
                 }
             }
             if ($storage->stmt_location) {
@@ -177,6 +279,140 @@ final class ClassLikeStorageProvider
 
             self::$new_storage[$k] = $storage;
             self::$storage[$k] = $storage;
+        }
+    }
+
+    /**
+     * Records a declaration dropped for another one, which a later merge can still replace: reportDuplicates() names
+     * the one kept in the end.
+     *
+     * @psalm-external-mutation-free
+     */
+    public function addDuplicate(string $fq_classlike_name, CodeLocation $location): void
+    {
+        $this->duplicates[strtolower($fq_classlike_name)][$location->getHash()] = [$fq_classlike_name, $location];
+    }
+
+    /**
+     * @param array<string, array<string, array{string, CodeLocation}>> $duplicates
+     * @psalm-external-mutation-free
+     */
+    public function addDuplicates(array $duplicates): void
+    {
+        foreach ($duplicates as $fq_classlike_name_lc => $declarations) {
+            $this->duplicates[$fq_classlike_name_lc] = ($this->duplicates[$fq_classlike_name_lc] ?? []) + $declarations;
+        }
+    }
+
+    /**
+     * @return array<string, array<string, array{string, CodeLocation}>>
+     * @psalm-mutation-free
+     */
+    public function getDuplicates(): array
+    {
+        return $this->duplicates;
+    }
+
+    /**
+     * Reports the declarations dropped since the last call, once every scanning process is merged
+     */
+    public function reportDuplicates(): void
+    {
+        $duplicates = $this->duplicates;
+        $this->duplicates = [];
+
+        foreach ($duplicates as $fq_classlike_name_lc => $declarations) {
+            $kept_location = (self::$storage[$fq_classlike_name_lc] ?? null)?->location;
+
+            foreach ($declarations as $hash => [$fq_classlike_name, $location]) {
+                // a scan that failed dropped it, and the other declaration is gone since
+                if ($hash === $kept_location?->getHash()) {
+                    continue;
+                }
+
+                $this->redeclared[$fq_classlike_name_lc] = true;
+                IssueBuffer::maybeAdd(
+                    new DuplicateClass(
+                        'Class ' . $fq_classlike_name . ' has already been defined'
+                        . ($kept_location ? ' in ' . $kept_location->file_path : ''),
+                        $location,
+                    ),
+                );
+            }
+        }
+    }
+
+    /**
+     * Whether the project declares the class-like again: the declaration that runs may not be the one of the storage
+     *
+     * @psalm-mutation-free
+     */
+    public function isRedeclared(string $fq_classlike_name): bool
+    {
+        return isset($this->redeclared[strtolower($fq_classlike_name)]);
+    }
+
+    /**
+     * Whether the storage is the one of a class-like of PHP that the analysed version doesn't have yet. A stub dates it
+     * with `@since`, and the callmaps date the methods of one known by reflection only.
+     */
+    public static function isNativeOfLaterPhpVersion(ClassLikeStorage $storage, int $analysis_php_version_id): bool
+    {
+        if ($storage->user_defined) {
+            return false;
+        }
+
+        if ($storage->stubbed) {
+            return $storage->since_php_version_id !== null
+                && $analysis_php_version_id < $storage->since_php_version_id;
+        }
+
+        $is_later = $analysis_php_version_id
+            < (self::VERSIONS_OF_CLASSES_WITHOUT_METHODS[strtolower($storage->name)] ?? 0);
+
+        foreach ($storage->declaring_method_ids as $method_name_lc => $_) {
+            $method_id = $storage->name . '::' . $method_name_lc;
+
+            // a class-like the analysed version has can have got other methods since
+            if (InternalCallMapHandler::inCallMap($method_id)) {
+                return false;
+            }
+
+            // DOMNameSpaceNode is older than these methods, its only ones
+            $is_later = $is_later
+                || ($method_name_lc !== '__sleep'
+                    && $method_name_lc !== '__wakeup'
+                    && InternalCallMapHandler::getIntroducingPhpVersionId($method_id) !== null);
+        }
+
+        return $is_later;
+    }
+
+    /**
+     * Makes the descendants of the class-like populated again, from the storage of the class-like as scanned now
+     */
+    public function repopulateDescendants(ClassLikeStorage $storage): void
+    {
+        // without the taint analysis, dependent_classlikes only lists the direct ones
+        $descendants = $storage->dependent_classlikes;
+        $level = $descendants;
+
+        while ($level !== []) {
+            $next_level = [];
+
+            foreach ($level as $descendant_name_lc => $_) {
+                try {
+                    $descendant_storage = $this->get($descendant_name_lc);
+                } catch (InvalidArgumentException) {
+                    continue;
+                }
+                $descendant_storage->populated = false;
+                $this->makeNew($descendant_name_lc);
+                $next_level += $descendant_storage->dependent_classlikes;
+            }
+
+            $level = array_diff_key($next_level, $descendants);
+            $descendants += $level;
         }
     }
 
@@ -205,7 +441,7 @@ final class ClassLikeStorageProvider
     /**
      * @param string $file_path the file that declared the class-like, which keys its cache entry. Not the file of
      *                          the storage's stmt_location, which a stub moves.
-     * @psalm-capabilities read-props|write-props|write-refs|read-globals|write-globals
+     * @psalm-capabilities read-props|write-this-props|write-props|write-refs|read-globals|write-globals
      */
     public function remove(string $fq_classlike_name, string $file_path): void
     {
@@ -213,7 +449,12 @@ final class ClassLikeStorageProvider
 
         $this->cache?->evict($fq_classlike_name_lc, $file_path);
 
-        unset(self::$storage[$fq_classlike_name_lc], self::$new_storage[$fq_classlike_name_lc]);
+        unset(
+            self::$storage[$fq_classlike_name_lc],
+            self::$new_storage[$fq_classlike_name_lc],
+            $this->redeclared[$fq_classlike_name_lc],
+        );
+        self::$storages_by_method = null;
     }
 
     /**
@@ -223,6 +464,20 @@ final class ClassLikeStorageProvider
     {
         self::$storage = [];
         self::$new_storage = [];
+        self::$inherited_storage = [];
+        self::$storages_by_method = null;
+    }
+
+    /**
+     * Sets aside the storages of the process that forked this one
+     *
+     * @psalm-capabilities read-globals|write-globals
+     */
+    public static function startScanningProcess(): void
+    {
+        $inherited_storage = self::$storage;
+        self::deleteAll();
+        self::$inherited_storage = $inherited_storage;
     }
 
     /**
@@ -231,5 +486,6 @@ final class ClassLikeStorageProvider
     public static function populated(): void
     {
         self::$new_storage = [];
+        self::$storages_by_method = null;
     }
 }

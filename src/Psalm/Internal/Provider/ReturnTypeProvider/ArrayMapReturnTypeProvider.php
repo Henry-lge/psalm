@@ -22,6 +22,7 @@ use Psalm\Internal\Analyzer\Statements\Expression\Call\RekeyedArrayTaints;
 use Psalm\Internal\Analyzer\Statements\Expression\Call\StaticCallAnalyzer;
 use Psalm\Internal\Analyzer\Statements\Expression\CallAnalyzer;
 use Psalm\Internal\Analyzer\Statements\Expression\ExpressionIdentifier;
+use Psalm\Internal\Analyzer\Statements\Expression\GlobalStateAnalyzer;
 use Psalm\Internal\Analyzer\StatementsAnalyzer;
 use Psalm\Internal\Codebase\CombinedFlowGraph;
 use Psalm\Internal\Codebase\InternalCallMapHandler;
@@ -51,6 +52,7 @@ use Psalm\Storage\Assertion\IsType;
 use Psalm\Type;
 use Psalm\Type\Atomic;
 use Psalm\Type\Atomic\TArray;
+use Psalm\Type\Atomic\TCallable;
 use Psalm\Type\Atomic\TCallableObject;
 use Psalm\Type\Atomic\TClosure;
 use Psalm\Type\Atomic\TKeyedArray;
@@ -118,7 +120,7 @@ final class ArrayMapReturnTypeProvider implements FunctionReturnTypeProviderInte
     public static function getDisplayName(string $var_id, string $file_path): string
     {
         if (!str_contains($var_id, '$__fake_') || !preg_match(
-            '/^(?:\$__fake_(?<array>\d+)_(?:item_var__|array_var__\[\$__fake_\d+_offset_var__\])'
+            '/^(?:\$__fake_(?<array>\d+)_(?:item_var__|(?:array_var|padded_var_\d+)__\[\$__fake_\d+_offset_var__\])'
                 . '|(?<array_id>.+?)\[\$__fake_\d+_offset_var__\])(?<suffix>.*)$/s',
             $var_id,
             $matches,
@@ -249,45 +251,100 @@ final class ArrayMapReturnTypeProvider implements FunctionReturnTypeProviderInte
             }
 
             if ($function_call_type->hasCallableType()) {
-                $closure_types = $function_call_type->getClosureTypes() ?: $function_call_type->getCallableTypes();
-                $closure_atomic_type = reset($closure_types);
-                assert($closure_atomic_type !== false);
+                $closure_return_type = null;
+                $closure_types = [];
 
-                // a type computed from the templates of a function (`list<key-of<T>>`) is not known without the
-                // elements, so its closure `f(...)` maps like its name `'f'`: by a call with them
-                $computed_from_templates_id = null;
+                // a union of callbacks maps the elements with any of them
+                foreach (ArrayReduceReturnTypeProvider::getCallbacks($function_call_type) as $callback) {
+                    if (!$callback instanceof TClosure && !$callback instanceof TCallable) {
+                        $callback_ids = CallAnalyzer::getFunctionIdsFromCallable(
+                            $statements_source,
+                            $function_call_arg->value,
+                            new Union([$callback]),
+                        );
 
-                if ($closure_atomic_type instanceof TClosure
-                    && $closure_atomic_type->callable_id !== null
-                    && !str_contains($closure_atomic_type->callable_id, '::')
-                    && $closure_atomic_type->return_type
-                    && (new ContainsTemplateExpressionVisitor())->isIn($closure_atomic_type->return_type)
-                    && $statements_source->getCodebase()->functions->functionExists(
+                        if ($callback_ids !== []) {
+                            $callback_return_type = self::getReturnTypeFromMappingIds(
+                                $statements_source,
+                                $callback_ids,
+                                $context,
+                                $function_call_arg,
+                                array_slice($call_args, 1),
+                            );
+                            $closure_return_type = Type::combineUnionTypes(
+                                $closure_return_type,
+                                $callback_return_type->isVoid()
+                                    ? Type::getNull()->addParentNodes($callback_return_type->parent_nodes)
+                                    : $callback_return_type,
+                                $statements_source->getCodebase(),
+                            );
+
+                            continue;
+                        }
+                    }
+
+                    $closure_types[] = $callback;
+                    $closure_atomic_type = CallableTypeComparator::getCallableFromAtomic(
+                        $statements_source->getCodebase(),
+                        $callback,
+                        null,
                         $statements_source,
-                        $closure_atomic_type->callable_id,
-                    )
-                ) {
-                    $computed_from_templates_id = $statements_source->getCodebase()->functions
-                        ->getStorage($statements_source, $closure_atomic_type->callable_id)
-                        ->cased_name ?? $closure_atomic_type->callable_id;
+                        $context,
+                    ) ?? new TCallable(null, Type::getMixed());
+
+                    // a type computed from the templates of a function (`list<key-of<T>>`) is not known without the
+                    // elements, so its closure `f(...)` maps like its name `'f'`: by a call with them
+                    $computed_from_templates_id = null;
+
+                    if ($closure_atomic_type instanceof TClosure
+                        && $closure_atomic_type->callable_id !== null
+                        && !str_contains($closure_atomic_type->callable_id, '::')
+                        && $closure_atomic_type->return_type
+                        && (new ContainsTemplateExpressionVisitor())->isIn($closure_atomic_type->return_type)
+                        && $statements_source->getCodebase()->functions->functionExists(
+                            $statements_source,
+                            $closure_atomic_type->callable_id,
+                        )
+                    ) {
+                        $computed_from_templates_id = $statements_source->getCodebase()->functions
+                            ->getStorage($statements_source, $closure_atomic_type->callable_id)
+                            ->cased_name ?? $closure_atomic_type->callable_id;
+                    }
+
+                    $closure_atomic_type = CallableTemplates::atBounds(
+                        $statements_source->getCodebase(),
+                        $closure_atomic_type,
+                    );
+                    $callback_return_type = $computed_from_templates_id !== null
+                        ? self::getReturnTypeFromMappingIds(
+                            $statements_source,
+                            [$computed_from_templates_id],
+                            $context,
+                            $function_call_arg,
+                            array_slice($call_args, 1),
+                        )
+                        : ($closure_atomic_type->return_type ?: Type::getMixed());
+
+                    if ($callback_return_type->isVoid()) {
+                        $callback_return_type = Type::getNull()->addParentNodes($callback_return_type->parent_nodes);
+                    }
+
+                    $closure_return_type = Type::combineUnionTypes(
+                        $closure_return_type,
+                        $callback_return_type,
+                        $statements_source->getCodebase(),
+                    );
                 }
 
-                $closure_atomic_type = CallableTemplates::atBounds(
-                    $statements_source->getCodebase(),
-                    $closure_atomic_type,
-                );
-                $closure_return_type = $computed_from_templates_id !== null
-                    ? self::getReturnTypeFromMappingIds(
-                        $statements_source,
-                        [$computed_from_templates_id],
-                        $context,
-                        $function_call_arg,
-                        array_slice($call_args, 1),
-                    )
-                    : ($closure_atomic_type->return_type ?: Type::getMixed());
+                assert($closure_return_type !== null && $closure_types !== [], 'There is at least one callable');
 
+                // the calls of the named callbacks gave their nodes already
                 $mapping_return_type = $closure_return_type->addParentNodes(
-                    self::getCallableReturnNodes($statements_source, $event, $function_call_type),
+                    self::getCallableReturnNodes(
+                        $statements_source,
+                        $event,
+                        (new Union($closure_types))->setParentNodes($function_call_type->parent_nodes),
+                    ),
                 );
             } else {
                 $mapping_function_ids = CallAnalyzer::getFunctionIdsFromCallable(
@@ -1056,6 +1113,41 @@ final class ArrayMapReturnTypeProvider implements FunctionReturnTypeProviderInte
             return Type::getNever();
         }
 
+        $unpadded_array_args = $array_args;
+
+        foreach ($array_args as $i => $array_arg) {
+            $array_type = $statements_source->node_data->getType($array_arg->value);
+
+            // createFakeCall() gives the null of an empty array
+            if ($array_type === null
+                || self::isKnownEmptyArray($array_type)
+                || !self::isPadded($statements_source, $array_arg, $unpadded_array_args)
+            ) {
+                continue;
+            }
+
+            $array_var_discriminator = $array_arg->value->getStartFilePos();
+            $array_var_name = "__fake_{$array_var_discriminator}_padded_var_{$i}__";
+            $array_vars['$' . $array_var_name] = (new Union([new TArray([
+                Type::getArrayKey(),
+                Type::combineUnionTypes(
+                    self::getElementType($array_type, $statements_source->codebase),
+                    Type::getNull(),
+                ),
+            ])]))->setParentNodes($array_type->parent_nodes);
+            self::recordArray(
+                $statements_source->getFilePath(),
+                $array_var_discriminator,
+                $original_array_args[$i]->value,
+            );
+            $array_args[$i] = new VirtualArg(
+                new VirtualVariable($array_var_name, $array_arg->value->getAttributes()),
+                false,
+                false,
+                $array_arg->getAttributes(),
+            );
+        }
+
         $context->vars_in_scope += $array_vars;
 
         // PHP evaluates the arrays once, and they are analysed already
@@ -1132,7 +1224,7 @@ final class ArrayMapReturnTypeProvider implements FunctionReturnTypeProviderInte
                 $array_type = $statements_source->node_data->getType($array_arg->value);
                 if ($array_type !== null
                     && !$array_arg->unpack
-                    && self::isKnownEmptyArray($statements_source->node_data->getType($array_args[$i]->value))
+                    && ($array_args[$i] !== $array_arg || self::isKnownEmptyArray($array_type))
                 ) {
                     $codebase->analyzer->addNodeType(
                         $statements_source->getFilePath(),
@@ -1170,11 +1262,65 @@ final class ArrayMapReturnTypeProvider implements FunctionReturnTypeProviderInte
 
     /**
      * @psalm-pure
-     * @psalm-assert-if-true !null $array_type
      */
     private static function isKnownEmptyArray(?Union $array_type): bool
     {
         return $array_type !== null && $array_type->isEmptyArray() && !$array_type->possibly_filled_by_include;
+    }
+
+    /**
+     * Whether array_map() gives null for the elements an array lacks: the number of its elements is known, and so is
+     * that another of the arrays has or may have more
+     *
+     * @param array<int, PhpParser\Node\Arg> $array_args
+     * @psalm-capabilities read-props
+     */
+    public static function isPadded(
+        StatementsAnalyzer $statements_analyzer,
+        PhpParser\Node\Arg $array_arg,
+        array $array_args,
+    ): bool {
+        [$min_count, $max_count] = self::getCountRange($statements_analyzer, $array_arg);
+
+        if ($max_count === null) {
+            return false;
+        }
+
+        foreach ($array_args as $other_arg) {
+            [$other_min_count, $other_max_count] = self::getCountRange($statements_analyzer, $other_arg);
+
+            // optional keys may be set in both arrays or in none (`array_map($f, array_keys($shape), $shape)`), so
+            // only the bounds of the same kind are compared
+            if ($other_max_count === null
+                ? $other_min_count > $max_count
+                : $other_min_count > $min_count || $other_max_count > $max_count
+            ) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * @return array{int, int|null} the least and the most elements the array has, null if there is no known limit
+     * @psalm-capabilities read-props
+     */
+    private static function getCountRange(StatementsAnalyzer $statements_analyzer, PhpParser\Node\Arg $array_arg): array
+    {
+        $array_type = $array_arg->unpack ? null : $statements_analyzer->node_data->getType($array_arg->value);
+
+        if (self::isKnownEmptyArray($array_type)) {
+            return [0, 0];
+        }
+
+        $array = $array_type?->isSingleAtomic() ? $array_type->getSingleAtomic() : null;
+
+        return match (true) {
+            $array instanceof TKeyedArray => [$array->getMinCount(), $array->getMaxCount()],
+            $array instanceof TNonEmptyArray => [$array->count ?? $array->min_count ?? 1, $array->count],
+            default => [0, null],
+        };
     }
 
     /**
@@ -1282,7 +1428,7 @@ final class ArrayMapReturnTypeProvider implements FunctionReturnTypeProviderInte
             ));
         }
 
-        return $elements_type->addParentNodes(
+        return GlobalStateAnalyzer::propagateToItem($elements_type, $unpacked_type)->addParentNodes(
             RekeyedArrayTaints::getArgumentNodesOfUnpacked($statements_analyzer, $unpacked_arg),
         );
     }

@@ -298,7 +298,13 @@ abstract class ClassLikeAnalyzer extends SourceAnalyzer
         $context->inside_throw = false;
         $context->inside_isset = false;
 
+        // the offset of a branch of the calling code means nothing in the method
+        $caller_branch_point = $context->branch_point;
+        $context->branch_point = null;
+
         $method_analyzer->analyze($context, new NodeDataProvider(), null, true);
+
+        $context->branch_point = $caller_branch_point;
 
         [
             $context->inside_assignment,
@@ -485,6 +491,14 @@ abstract class ClassLikeAnalyzer extends SourceAnalyzer
                 $statements_analyzer->getSuppressedIssues(),
             );
         }
+
+        ExperimentalCodeUse::checkClass(
+            $statements_analyzer,
+            $context->self,
+            $storage,
+            $code_location,
+            $statements_analyzer->getSuppressedIssues(),
+        );
 
         // the initializations pass analyzes the code again
         if ($uses_class && !$context->collect_initializations && $storage->internal !== []) {
@@ -1797,7 +1811,10 @@ abstract class ClassLikeAnalyzer extends SourceAnalyzer
         $type_template_count = PurityArguments::countTypeTemplates($parent_storage);
         $purity_template_count = $expected_param_count - $type_template_count;
 
-        if ($parent_storage->getRequiredTemplateParamCount() > $given_param_count) {
+        // a purity argument is not a type argument
+        if ($parent_storage->getRequiredTemplateParamCount() > $given_param_count
+            || TemplateDefaults::getRequiredTypeTemplateCount($parent_storage) > $given_param_count - $purity_arg_count
+        ) {
             IssueBuffer::maybeAdd(
                 new MissingTemplateParam(
                     $storage->name . ' has missing template params when extending ' . $parent_storage->name

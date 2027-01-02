@@ -6,7 +6,6 @@ namespace Psalm\Internal\PhpVisitor\Reflector;
 
 use Closure;
 use Exception;
-use InvalidArgumentException;
 use LogicException;
 use PhpParser;
 use PhpParser\Modifiers;
@@ -34,6 +33,7 @@ use Psalm\Internal\Analyzer\Statements\Expression\SimpleTypeInferer;
 use Psalm\Internal\Analyzer\Statements\Expression\SyntaxVersionAnalyzer;
 use Psalm\Internal\Codebase\PropertyMap;
 use Psalm\Internal\MethodIdentifier;
+use Psalm\Internal\Provider\ClassLikeStorageProvider;
 use Psalm\Internal\Provider\NodeDataProvider;
 use Psalm\Internal\Provider\StatementsProvider;
 use Psalm\Internal\Scanner\ClassLikeDocblockComment;
@@ -58,7 +58,6 @@ use Psalm\Internal\TypeVisitor\FromDocblockSetter;
 use Psalm\Internal\TypeVisitor\TypeAliasCollector;
 use Psalm\Internal\TypeVisitor\TypeScanner;
 use Psalm\Issue\ConstantDeclarationInTrait;
-use Psalm\Issue\DuplicateClass;
 use Psalm\Issue\DuplicateConstant;
 use Psalm\Issue\DuplicateEnumCase;
 use Psalm\Issue\DuplicateProperty;
@@ -202,10 +201,9 @@ final class ClassLikeNodeScanner
                 $this->codebase->scanner->registerReflectedClassLikeStorage($fq_classlike_name);
             }
 
-            if ($this->codebase->classlike_storage_provider->has($fq_classlike_name_lc)) {
-                $duplicate_storage = $this->codebase->classlike_storage_provider->get(
-                    $fq_classlike_name_lc,
-                );
+            $duplicate_storage = $this->codebase->classlike_storage_provider->getDeclared($fq_classlike_name_lc);
+
+            if ($duplicate_storage !== null) {
                 $replaced_storage = $duplicate_storage;
 
                 // don't override data from files that are getting analyzed with data from stubs
@@ -218,12 +216,12 @@ final class ClassLikeNodeScanner
                 }
 
                 if (!$this->codebase->register_stub_files) {
-                    // A native class stubbed with an `@since` newer than the analysed PHP version
-                    // is not available there, so a project definition is a polyfill: it replaces
-                    // the stub rather than duplicating it.
-                    $is_polyfill = $duplicate_storage->stubbed
-                        && $duplicate_storage->since_php_version_id !== null
-                        && $this->codebase->analysis_php_version_id < $duplicate_storage->since_php_version_id;
+                    // a definition of a native class the analysed PHP version doesn't have is a polyfill: it
+                    // replaces the native class rather than duplicating it
+                    $is_polyfill = ClassLikeStorageProvider::isNativeOfLaterPhpVersion(
+                        $duplicate_storage,
+                        $this->codebase->analysis_php_version_id,
+                    );
 
                     if (!$is_polyfill && (!$duplicate_storage->stmt_location
                         || $duplicate_storage->stmt_location->file_path !== $this->file_path
@@ -245,19 +243,12 @@ final class ClassLikeNodeScanner
                             || !$duplicate_storage->location
                             || $analyzer->isOwnCodeFile($duplicate_storage->location->file_path)
                         ) {
-                            IssueBuffer::maybeAdd(
-                                new DuplicateClass(
-                                    'Class ' . $fq_classlike_name . ' has already been defined'
-                                    . ($duplicate_storage->location
-                                        ? ' in ' . $duplicate_storage->location->file_path
-                                        : ''),
-                                    $name_location,
-                                ),
+                            $this->codebase->classlike_storage_provider->addDuplicate(
+                                $fq_classlike_name,
+                                $name_location,
                             );
 
                             $this->file_storage->has_visitor_issues = true;
-
-                            $duplicate_storage->has_visitor_issues = true;
 
                             return false;
                         }
@@ -296,7 +287,7 @@ final class ClassLikeNodeScanner
                         $storage->parent_interfaces = [];
                     }
 
-                    $this->repopulateDescendants($storage);
+                    $this->codebase->classlike_storage_provider->repopulateDescendants($storage);
                 }
             }
         }
@@ -310,7 +301,7 @@ final class ClassLikeNodeScanner
             // the class-likes populated from the storage this one replaces recorded themselves on it (has_children,
             // dependent_classlikes)
             if ($replaced_storage?->populated) {
-                $this->repopulateDescendants($replaced_storage);
+                $this->codebase->classlike_storage_provider->repopulateDescendants($replaced_storage);
             }
         }
 
@@ -709,6 +700,7 @@ final class ClassLikeNodeScanner
             }
 
             $storage->deprecated = $docblock_info->deprecated || $storage->deprecated;
+            $storage->experimental = $docblock_info->experimental || $storage->experimental;
             $storage->named_arguments = $docblock_info->named_arguments ?? $storage->named_arguments;
 
             if (count($docblock_info->psalm_internal) !== 0) {
@@ -770,6 +762,8 @@ final class ClassLikeNodeScanner
                     if ($mixin_type instanceof TNamedObject) {
                         /** @psalm-suppress InaccessibleProperty We just created this type, which can't be a constant */
                         $mixin_type->offset_start = $mixin_type->offset_end = null;
+                        /** @psalm-suppress InaccessibleProperty nor the type a name like `Boolean` is */
+                        $mixin_type->scalar = null;
                         $storage->namedMixins[] = $mixin_type;
                         $storage->declaredMixins[] = $mixin_type;
                     }
@@ -1847,6 +1841,7 @@ final class ClassLikeNodeScanner
         $comment = $stmt->getDocComment();
         $var_comment = null;
         $deprecated = false;
+        $experimental = false;
         $description = null;
         $since_php_version_id = null;
         $taint_source_types = 0;
@@ -1860,6 +1855,8 @@ final class ClassLikeNodeScanner
             if (isset($comments->tags['deprecated'])) {
                 $deprecated = true;
             }
+
+            $experimental = isset($comments->tags['experimental']);
 
             $since_php_version_id = $comments->parseSincePhpVersionId($this->file_path);
 
@@ -2017,6 +2014,7 @@ final class ClassLikeNodeScanner
                 $signature_type,
                 $taint_source_types,
                 $this->getValueConstants($const->value, $fq_classlike_name, $storage->parent_class),
+                $experimental,
             );
 
             // a docblock type is declared too: an override is checked against it
@@ -2206,6 +2204,7 @@ final class ClassLikeNodeScanner
 
         if (!isset($storage->enum_cases[$stmt->name->name])) {
             $deprecated = false;
+            $experimental = false;
             $taint_source_types = 0;
 
             $attrs = $this->getAttributes($stmt->attrGroups, $storage);
@@ -2230,6 +2229,8 @@ final class ClassLikeNodeScanner
                     $deprecated = true;
                 }
 
+                $experimental = isset($comments->tags['experimental']);
+
                 $taint_source_types = $this->getTaintSources($comments, $storage, $case_location, 'constant') ?? 0;
             }
             $storage->enum_cases[$stmt->name->name] = new EnumCaseStorage(
@@ -2239,6 +2240,7 @@ final class ClassLikeNodeScanner
                 $attrs,
                 $taint_source_types,
                 $non_literal_value_type,
+                $experimental,
             );
         } else {
             $this->file_storage->scan_issues[] = new DuplicateEnumCase(
@@ -2410,6 +2412,7 @@ final class ClassLikeNodeScanner
                 ? self::getLiteralDefaultId($property->default)
                 : null;
             $property_storage->deprecated = $var_comment ? $var_comment->deprecated : false;
+            $property_storage->experimental = $var_comment && $var_comment->experimental;
             $property_storage->since_php_version_id = $since_php_version_id;
             $property_storage->suppressed_issues = $suppressed_issues;
             $property_storage->internal = $var_comment ? $var_comment->psalm_internal : [];
@@ -2623,34 +2626,6 @@ final class ClassLikeNodeScanner
         }
 
         return false;
-    }
-
-    /**
-     * Makes the descendants of the class-like populated again, from the storage of the class-like as scanned now
-     */
-    private function repopulateDescendants(ClassLikeStorage $storage): void
-    {
-        // without the taint analysis, dependent_classlikes only lists the direct ones
-        $descendants = $storage->dependent_classlikes;
-        $level = $descendants;
-
-        while ($level !== []) {
-            $next_level = [];
-
-            foreach ($level as $descendant_name_lc => $_) {
-                try {
-                    $descendant_storage = $this->codebase->classlike_storage_provider->get($descendant_name_lc);
-                } catch (InvalidArgumentException) {
-                    continue;
-                }
-                $descendant_storage->populated = false;
-                $this->codebase->classlike_storage_provider->makeNew($descendant_name_lc);
-                $next_level += $descendant_storage->dependent_classlikes;
-            }
-
-            $level = array_diff_key($next_level, $descendants);
-            $descendants += $level;
-        }
     }
 
     /**

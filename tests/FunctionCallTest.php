@@ -2076,6 +2076,36 @@ final class FunctionCallTest extends TestCase
                     $r = stream_select($read, $w = null, $e = null, 0);',
                 'assertions' => [],
             ],
+            'streamSelectKeepsAnArrayWhoseItemsAreNotKnownToBeResources' => [
+                'code' => '<?php
+                    function wait(mixed $socket, bool $writes): string {
+                        $read = $except = null;
+                        $write = $writes ? [$socket] : null;
+                        /** @psalm-suppress MixedArgumentTypeCoercion */
+                        stream_select($read, $write, $except, 0);
+                        /** @psalm-check-type-exact $write = array<array-key, resource>|null */;
+
+                        return $write !== null ? "write" : "none";
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
+            'streamSelectKeepsAnArrayOfAlternativeShapesWhoseItemsAreNotKnownToBeResources' => [
+                'code' => '<?php
+                    /** @param resource $s */
+                    function f($s, mixed $m, bool $b, bool $c): string {
+                        $read = $except = null;
+                        $write = $b ? ($c ? ["x" => $m] : ["y" => $m, "z" => $s]) : null;
+                        /** @psalm-suppress MixedArgumentTypeCoercion */
+                        stream_select($read, $write, $except, 0);
+
+                        return $write !== null ? "write" : "none";
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
             'socketSelectKeepsOnlyTheReadySockets' => [
                 'code' => '<?php
                     function isReadable(Socket $peer): bool {
@@ -7743,6 +7773,41 @@ final class FunctionCallTest extends TestCase
                     'assertions' => [],
                     'ignored_issues' => [],
                     'php_version' => '7.4',
+            ],
+            'replaceCallbacksMayReturnWhatPhpConvertsToAString' => [
+                'code' => '<?php
+                    function countMatches(string $text): ?string {
+                        return preg_replace_callback("/a+/", static fn(array $match): int => count($match), $text);
+                    }
+
+                    function halfMatches(string $text): ?string {
+                        return preg_replace_callback("/a+/", static fn(array $match): float => count($match) / 2, $text);
+                    }
+
+                    function describeMatches(string $text): ?string {
+                        return preg_replace_callback("/a+/", static fn(array $match): Stringable => new Exception(), $text);
+                    }
+
+                    function countEachMatch(string $text): ?string {
+                        return preg_replace_callback_array(["/a+/" => static fn(array $match): int => count($match)], $text);
+                    }
+
+                    function halfEachMatch(string $text): ?string {
+                        return preg_replace_callback_array(
+                            ["/a+/" => static fn(array $match): float => count($match) / 2],
+                            $text,
+                        );
+                    }
+
+                    function describeEachMatch(string $text): ?string {
+                        return preg_replace_callback_array(
+                            ["/a+/" => static fn(array $match): Stringable => new Exception()],
+                            $text,
+                        );
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
             ],
             'compactDefinedVariable' => [
                 'code' => '<?php
@@ -14876,6 +14941,50 @@ final class FunctionCallTest extends TestCase
                     );',
                 'error_message' => 'PossiblyNullArgument',
                 'error_levels' => ['PossiblyUndefinedIntArrayOffset'],
+            ],
+            'strReplaceWithAnArrayItem' => [
+                'code' => '<?php
+                    function replaceItems(string $text): string {
+                        return str_replace(["a"], [["b"]], $text);
+                    }',
+                'error_message' => 'InvalidArgument',
+            ],
+            'strReplaceWithABoolItem' => [
+                'code' => '<?php
+                    function replaceItems(bool $b, string $text): string {
+                        return str_replace(["a"], [$b], $text);
+                    }',
+                'error_message' => 'InvalidArgument',
+            ],
+            'strReplaceWithANullItem' => [
+                'code' => '<?php
+                    function replaceItems(?string $a, string $text): string {
+                        return str_replace(["a"], [$a], $text);
+                    }',
+                'error_message' => 'InvalidArgument',
+            ],
+            'pregReplaceCallbackReturningNull' => [
+                'code' => '<?php
+                    function replace(string $text): ?string {
+                        return preg_replace_callback("/a+/", static fn(array $m): ?string => $m[0] === "a" ? null : "b", $text);
+                    }',
+                'error_message' => 'InvalidArgument',
+            ],
+            'pregReplaceCallbackWithoutReturn' => [
+                'code' => '<?php
+                    function replace(string $text): ?string {
+                        return preg_replace_callback("/a+/", static function (array $m): void {
+                            strtoupper($m[0]);
+                        }, $text);
+                    }',
+                'error_message' => 'InvalidArgument',
+            ],
+            'pregReplaceCallbackReturningAnArray' => [
+                'code' => '<?php
+                    function matches(string $text): ?string {
+                        return preg_replace_callback("/a+/", static fn(array $match): array => $match, $text);
+                    }',
+                'error_message' => 'InvalidArgument',
             ],
             'arrayIsListOfAShapeWithARequiredKeyAfterAGapInItsListKeys' => [
                 'code' => <<<'PHP'

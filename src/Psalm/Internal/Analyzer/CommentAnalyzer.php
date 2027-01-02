@@ -293,6 +293,7 @@ final class CommentAnalyzer
         $var_comment = new VarDocblockComment();
         $var_comment->description = $parsed_docblock->description;
         $var_comment->deprecated = isset($tags['deprecated']);
+        $var_comment->experimental = isset($tags['experimental']);
         $var_comment->readonly = isset($tags['readonly'])
             || isset($tags['psalm-readonly'])
             || isset($tags['psalm-readonly-allow-private-mutation']);
@@ -763,7 +764,7 @@ final class CommentAnalyzer
         $aliases = $statements_analyzer->getAliases();
         $template_type_map = $statements_analyzer->getTemplateTypeMap() ?? [];
         // the type aliases of the file the docblock is in, which an inherited method is not analysed as part of
-        $type_aliases = $codebase->file_storage_provider->get($statements_analyzer->getFilePath())->type_aliases;
+        $type_aliases = $statements_analyzer->getTypeAliases();
 
         // the unknown tags of the docblock of the statement are already reported
         $parsed_docblock = $statements_analyzer->getParsedDocblock($doc_comment);
